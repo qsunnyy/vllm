@@ -116,8 +116,10 @@ def _matmul(x: torch.Tensor, weight: torch.Tensor, tp_size: int) -> torch.Tensor
     leaves = _LEAVES // tp_size
     partials = x.new_empty((leaves, m, n))
     if m:
-        # Keep the tensor-core tile fixed as the number of input rows changes.
-        bm, bn = 16, 128
+        # Change only the output tile. The global leaf boundaries and
+        # order of FP32 K blocks are independent of the number of rows.
+        bm = 16 if m < 64 else 64
+        bn = 64
         _leaf_matmul[(triton.cdiv(m, bm), triton.cdiv(n, bn), leaves)](
             x,
             weight,

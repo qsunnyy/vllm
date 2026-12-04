@@ -215,3 +215,41 @@ def test_real_tp_inductor_and_cuda_graph(tp_size, tmp_path):
         nprocs=tp_size,
         join=True,
     )
+
+
+@pytest.mark.parametrize("m", [1, 10, 63, 64, 65, 127, 128, 129, 512])
+def test_adaptive_tile_matches_fixed_tile(m):
+    if torch.version.cuda is None or not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+
+    from vllm.model_executor.determinism.four_leaf import _fold_leaves, _leaf_matmul
+    from vllm.triton_utils import triton
+
+    x, weight, _ = _inputs("cuda")
+    rows = torch.arange(m, device=x.device) % x.shape[0]
+    x = x[rows]
+    n = weight.shape[0]
+    for tp_size in _TP_SIZES:
+        leaves = 4 // tp_size
+        for shard, w in zip(
+            x.chunk(tp_size, -1), weight.chunk(tp_size, -1), strict=True
+        ):
+            partials = x.new_empty((leaves, m, n))
+            _leaf_matmul[(triton.cdiv(m, 16), triton.cdiv(n, 128), leaves)](
+                shard,
+                w,
+                partials,
+                m,
+                n,
+                shard.shape[-1] // leaves,
+                *shard.stride(),
+                *w.stride(),
+                16,
+                128,
+                64,
+                num_warps=4,
+                num_stages=3,
+            )
+            expected = _fold_leaves(partials)
+            _assert_bits(_matmul(shard, w, tp_size), expected)
+            _assert_bits(_matmul(shard.flip(0), w, tp_size), expected.flip(0))
